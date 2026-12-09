@@ -47,14 +47,17 @@ def _store_connector(
     client: Mock | None = None,
     transfer: Mock | None = None,
     heartbeat: Mock | None = None,
+    kv_groups: list[SGLangKVComponentGroup] | None = None,
 ) -> Iterator[tuple[UnifiedLMCacheMPConnector, Mock, Mock]]:
     """Construct a connector with mocked transfer and heartbeat dependencies."""
     adapter = Mock()
-    adapter.resolve_registered_groups.return_value = [
-        SGLangKVComponentGroup(
-            "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
-        )
-    ]
+    if kv_groups is None:
+        kv_groups = [
+            SGLangKVComponentGroup(
+                "full", (torch.empty(32, 2, 3),), tokens_per_block=4, slots_per_block=4
+            )
+        ]
+    adapter.resolve_registered_groups.return_value = kv_groups
     adapter.is_mla_enabled.return_value = False
     adapter_name = "lmcache.integration.sglang.unified_kv_adapter"
     adapter_module = ModuleType(adapter_name)
@@ -1656,9 +1659,49 @@ class TestSGLangRecovery:
         )
 
 
-def _group(*dtypes: torch.dtype) -> SimpleNamespace:
-    return SimpleNamespace(
-        kv_tensors=[SimpleNamespace(dtype=dtype) for dtype in dtypes]
+@pytest.mark.parametrize("layer_count,indexer", [(27, False), (72, False), (2, True)])
+def test_kv_dtype_is_part_of_lookup_and_store_object_keys(
+    layer_count: int, indexer: bool
+) -> None:
+    """Uniform and mixed tags must reach the same lookup and store keys."""
+    tensors = tuple(
+        torch.empty(32, 2, 3, dtype=torch.bfloat16) for _ in range(layer_count)
+    )
+    dtypes: tuple[tuple[str, tuple[torch.dtype, ...]], ...] = ()
+    expected = "bf16"
+    if indexer:
+        tensors += (torch.empty(32, 1, 3, dtype=torch.float8_e4m3fn),)
+        dtypes = (
+            ("attention", (torch.bfloat16,) * layer_count),
+            ("indexer", (torch.float8_e4m3fn,)),
+        )
+        expected = "attention:bf16|indexer:f8e4m3"
+    group = SGLangKVComponentGroup(
+        "full",
+        tensors,
+        cache_dtypes=dtypes,
+        tokens_per_block=4,
+        slots_per_block=4,
+    )
+    client = Mock()
+    with _store_connector(client=client, kv_groups=[group]) as (connector, transfer, _):
+        connector.submit_lookup(
+            "lookup", list(range(8)), local_hit_tokens=0, cache_salt=""
+        )
+        _submit_store(connector, 8, request_id="store")
+
+    lookup_key = client.lookup.call_args.args[0]
+    store_key = transfer.submit_store.call_args.args[1]
+    for key in (lookup_key, store_key):
+        objects = ipc_key_to_object_keys(
+            key, [bytes(32)], [0], DEFAULT_SHARD_REPLICATION_DESC
+        )
+        assert dict(objects[0][0].identity.tags) == {"kv_dtype": expected}
+
+
+def _group(*dtypes: torch.dtype, name: str = "full") -> SGLangKVComponentGroup:
+    return SGLangKVComponentGroup(
+        name=name, kv_tensors=tuple(torch.empty(0, dtype=dtype) for dtype in dtypes)
     )
 
 
@@ -1669,12 +1712,17 @@ def test_group_dtype_tag_lists_every_group() -> None:
         _groups_kv_dtype_tag,
     )
 
-    engine_a = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.bfloat16)])
-    engine_b = _groups_kv_dtype_tag([_group(torch.float16), _group(torch.float32)])
+    full = _group(torch.float16)
+    swa = _group(torch.bfloat16, name="swa")
 
-    assert engine_a == "f16;bf16"
-    assert engine_b == "f16;f32"
-    assert engine_a != engine_b
+    assert _groups_kv_dtype_tag([full, swa]) == "attention:f16|swa:bf16"
+    assert _groups_kv_dtype_tag([swa, full]) == "attention:f16|swa:bf16"
+    assert (
+        _groups_kv_dtype_tag(
+            [_group(torch.bfloat16), _group(torch.float16, name="swa")]
+        )
+        == "attention:bf16|swa:f16"
+    )
 
 
 def test_group_dtype_tag_keeps_tensor_order() -> None:
@@ -1687,8 +1735,8 @@ def test_group_dtype_tag_keeps_tensor_order() -> None:
     forward = _groups_kv_dtype_tag([_group(torch.float16, torch.bfloat16)])
     reverse = _groups_kv_dtype_tag([_group(torch.bfloat16, torch.float16)])
 
-    assert forward == "f16,bf16"
-    assert reverse == "bf16,f16"
+    assert forward == "attention:f16,bf16"
+    assert reverse == "attention:bf16,f16"
     assert forward != reverse
 
 
@@ -1699,10 +1747,11 @@ def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> No
         _groups_kv_dtype_tag,
     )
 
-    all_bf16 = [_group(*([torch.bfloat16] * 72))]
-    last_f16 = [_group(*([torch.bfloat16] * 71), torch.float16)]
+    mixed_prefix = [torch.float16, *([torch.bfloat16] * 70)]
+    last_bf16 = [_group(*mixed_prefix, torch.bfloat16)]
+    last_f16 = [_group(*mixed_prefix, torch.float16)]
 
-    signature = _groups_kv_dtype_tag(all_bf16)
+    signature = _groups_kv_dtype_tag(last_bf16)
     changed = _groups_kv_dtype_tag(last_f16)
 
     assert len(signature) <= 256
@@ -1710,7 +1759,7 @@ def test_group_dtype_tag_folds_a_long_list_without_losing_the_last_layer() -> No
     assert len(changed) <= 256
     assert changed.startswith("sha256:")
     assert signature != changed
-    assert signature == _groups_kv_dtype_tag(all_bf16)
+    assert signature == _groups_kv_dtype_tag(last_bf16)
 
 
 class TestSGLangModelRevision(unittest.TestCase):
