@@ -30,7 +30,7 @@ from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
     pack_token_prefix,
 )
-from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.custom_types import EngineType, PrefetchHit
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.distributed.api import (
@@ -407,6 +407,8 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._transfer_ctx_lock = threading.Lock()
     connector._closed = False
     connector._model_revision = None
+    connector._kv_groups = ()
+    connector._prefetch_hit_supported = True
     connector._active_sessions = set()
     connector._control_futures = []
     connector.tp_size = 1
@@ -1007,6 +1009,30 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
         self.assertTrue(operation.locks_held)
         self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 12)
+
+    def test_mamba_poll_keeps_full_hint_separate_from_restorable_hit(self):
+        self.connector.chunk_size = 4
+        self.connector._lookup_leader = True
+        self.connector._kv_groups = (SimpleNamespace(recurrent_state=True),)
+        self.connector._req_client = Mock()
+        self.connector._store_submitted_tokens = {}
+        self.connector._req_client.query_prefetch_hit.return_value = _ResultFuture(
+            True, PrefetchHit(hit_tokens=8, full_hit_tokens=16)
+        )
+        operation = LMCacheLookupOperation(
+            request_id="lookup-request",
+            token_ids=list(range(16)),
+            local_hit_tokens=0,
+            cache_salt="",
+            submission_future=_ResultFuture(True, None),
+        )
+
+        self.assertIsNone(self.connector.poll_lookup(operation))
+        self.assertEqual(self.connector.poll_lookup(operation), 8)
+        self.assertEqual(operation.full_hit_tokens, 16)
+        self.assertTrue(operation.locks_held)
+        self.assertEqual(self.connector._store_submitted_tokens["lookup-request"], 8)
+        self.connector._req_client.query_prefetch_status.assert_not_called()
 
     def test_slots_to_blocks_rejects_partial_page(self):
         with self.assertRaisesRegex(ValueError, "complete SGLang pages"):

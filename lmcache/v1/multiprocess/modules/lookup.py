@@ -9,7 +9,7 @@ import time
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
@@ -635,6 +635,18 @@ class LookupModule(DiscoverableModule):
             invalid). The hit is a multiple of the chunk size unless it ends
             with an unfull chunk.
         """
+
+        result = self._poll_prefetch_hit(request_id, include_full=False)
+        return None if result is None else result.hit_tokens
+
+    @request_handler(HandlerType.BLOCKING)
+    def query_prefetch_hit(self, request_id: str) -> PrefetchHit | None:
+        """Poll once, also returning advisory FULL attention presence."""
+        return self._poll_prefetch_hit(request_id, include_full=True)
+
+    def _poll_prefetch_hit(
+        self, request_id: str, *, include_full: bool
+    ) -> PrefetchHit | None:
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.get(request_id)
         if job is None:
@@ -642,9 +654,9 @@ class LookupModule(DiscoverableModule):
                 "Prefetch job for request %s not found (already completed or invalid)",
                 request_id,
             )
-            return 0
+            return PrefetchHit(0, 0)
 
-        return self._consume_prefetch_result(job)
+        return self._consume_prefetch_result(job, include_full=include_full)
 
     @request_handler(HandlerType.BLOCKING)
     def wait_prefetch_status(
@@ -955,7 +967,9 @@ class LookupModule(DiscoverableModule):
             )
         )
 
-    def _consume_prefetch_result(self, job: _PrefetchJob) -> int | None:
+    def _consume_prefetch_result(
+        self, job: _PrefetchJob, *, include_full: bool = False
+    ) -> PrefetchHit | None:
         """Hand a finished prefetch result over to the request's session.
 
         Takes the result from the storage manager (each result is returned
@@ -966,8 +980,8 @@ class LookupModule(DiscoverableModule):
         about what a lookup locked.
 
         Returns:
-            The hit token count: the boundary of the unfull chunk read-locked
-            after the hit prefix, else the hit prefix's tokens.
+            The restorable hit and, when requested, advisory FULL coverage.
+            The restorable hit includes any read-locked partial chunk.
             None while the prefetch is still running (the job is kept so a
             later call can resolve it).
         """
@@ -1066,7 +1080,22 @@ class LookupModule(DiscoverableModule):
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(job.request_id, None)
 
-        return unfull_chunk_boundary or found_count * chunk_size
+        hit_tokens = unfull_chunk_boundary or found_count * chunk_size
+        full_only_tokens = hit_tokens
+        if include_full and result.found_cells:
+            # Presence before the joint lookup trims unlocked objects. This
+            # boundary is advisory and never extends the retrieve or lock range.
+            full_rows = [
+                row
+                for row, window in zip(result.found_cells, job.row_windows, strict=True)
+                if window < 0
+            ]
+            if full_rows:
+                full_chunks, _ = fold_unfold_grouped(full_rows, [-1] * len(full_rows))
+                full_only_tokens = max(
+                    hit_tokens, (job.start_chunk + full_chunks) * chunk_size
+                )
+        return PrefetchHit(hit_tokens, full_only_tokens)
 
     def _lock_unfull_chunk(
         self,

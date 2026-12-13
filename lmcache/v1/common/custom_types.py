@@ -553,3 +553,11 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+@dataclass(frozen=True)
+class PrefetchHit:
+    """Restorable prefix and advisory full-attention presence, in tokens."""
+
+    hit_tokens: int
+    full_hit_tokens: int

@@ -31,12 +31,13 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
     SGLangKVComponentGroup,
 )
 from lmcache.v1.client.heartbeat import HeartbeatThread
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchHit
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
+from lmcache.v1.transport.errors import MPRequestError
 
 if TYPE_CHECKING:
     # First Party
@@ -350,6 +351,7 @@ class UnifiedLMCacheMPConnector:
         # One entry per registered group: groups can disagree on dtype.
         self._kv_dtype_tag = _groups_kv_dtype_tag(wire_groups)
         self._kv_groups = tuple(wire_groups)
+        self._prefetch_hit_supported = True
         (
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
@@ -865,7 +867,8 @@ class UnifiedLMCacheMPConnector:
         """Return total hit tokens, or ``None`` while lookup+prefetch runs."""
         if operation.total_hit_tokens is not None:
             return operation.total_hit_tokens
-        result = -1
+        result = full_result = -1
+        report_full = any(group.recurrent_state for group in self._kv_groups)
         # LOOKUP is leader-owned, so its status reduction also carries health.
         if self.is_lookup_leader and not self.is_healthy:
             result = 0
@@ -877,9 +880,12 @@ class UnifiedLMCacheMPConnector:
                     result = -1
                 elif operation.completion_future is None:
                     operation.submission_future.result(timeout=0)
-                    operation.completion_future = (
-                        self._req_client.query_prefetch_status(operation.request_id)
+                    query = (
+                        self._req_client.query_prefetch_hit
+                        if report_full and self._prefetch_hit_supported
+                        else self._req_client.query_prefetch_status
                     )
+                    operation.completion_future = query(operation.request_id)
                     result = -1
                 elif not operation.completion_future.query():
                     result = -1
@@ -891,20 +897,46 @@ class UnifiedLMCacheMPConnector:
                     # unlike WAIT_PREFETCH_STATUS, no server worker remains
                     # blocked for the lifetime of the prefetch operation.
                     operation.completion_future = None
-                    result = -1 if matched_tokens is None else int(matched_tokens)
+                    if isinstance(matched_tokens, PrefetchHit):
+                        result = matched_tokens.hit_tokens
+                        full_result = matched_tokens.full_hit_tokens
+                    elif matched_tokens is not None:
+                        result = int(matched_tokens)
+            except MPRequestError as exc:
+                if (
+                    report_full
+                    and self._prefetch_hit_supported
+                    and operation.completion_future is not None
+                    and exc.code == "UNIMPLEMENTED"
+                ):
+                    # A legacy server has not consumed the lookup. Poll its old RPC.
+                    self._prefetch_hit_supported = False
+                    operation.completion_future = None
+                else:
+                    logger.exception(
+                        "LMCache lookup completion failed for %s", operation.request_id
+                    )
+                    result = 0
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
                 )
                 result = 0
 
-        result = self._sync_leader_int(result)
+        if report_full:
+            status = torch.tensor([result, full_result], dtype=torch.int64, device="cpu")
+            self._parallel_all_reduce(status, dist.ReduceOp.MAX)
+            result, full_result = status.tolist()
+        else:
+            result = self._sync_leader_int(result)
         if result < 0:
             return None
         aligned_end = (
             _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
         )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
+        if report_full:
+            operation.full_hit_tokens = min(max(result, full_result), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
         if operation.total_hit_tokens > previous_store_end:

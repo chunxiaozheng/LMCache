@@ -23,6 +23,15 @@ message QueryPrefetchStatusResponse {
   optional int64 chunk_count = 1;
 }
 
+message PrefetchHit {
+  int64 hit_tokens = 1;
+  int64 full_hit_tokens = 2;
+}
+
+message QueryPrefetchHitResponse {
+  PrefetchHit hit = 1;
+}
+
 message WaitPrefetchStatusRequest {
   string request_id = 1;
   double timeout = 2;
@@ -56,6 +65,8 @@ service LookupService {
   rpc Lookup(LookupRequest) returns (LookupResponse);
   rpc QueryPrefetchStatus(QueryPrefetchStatusRequest)
       returns (QueryPrefetchStatusResponse);
+  rpc QueryPrefetchHit(QueryPrefetchStatusRequest)
+      returns (QueryPrefetchHitResponse);
   rpc WaitPrefetchStatus(WaitPrefetchStatusRequest)
       returns (WaitPrefetchStatusResponse);
   rpc FreeLookupLocks(FreeLookupLocksRequest) returns (FreeLookupLocksResponse);
