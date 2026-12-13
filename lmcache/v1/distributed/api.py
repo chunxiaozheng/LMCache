@@ -942,26 +942,30 @@ def ipc_key_to_object_keys(
     )
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
-    return [
-        [
-            ObjectKey(
-                chunk_hash=chunk_hash,
-                model_name=ipc_key.model_name,
-                kv_rank=kv_rank,
-                object_group_id=object_group_id,
-                cache_salt=cache_salt,
-                extra_attributes=extra_attributes,
-                tags=tags,
-            )
-            for chunk_hash in chunk_hashes
-            for kv_rank in _lookup_kv_ranks(
-                ipc_key,
-                shard_replication_desc.tp_replicas(object_group_id),
-                shard_replication_desc.dcp_shards(object_group_id),
-            )
-        ]
-        for object_group_id in object_group_ids
-    ]
+    # All chunks in a group address the same KV ranks.
+    keys = []
+    for object_group_id in object_group_ids:
+        kv_ranks = _lookup_kv_ranks(
+            ipc_key,
+            shard_replication_desc.tp_replicas(object_group_id),
+            shard_replication_desc.dcp_shards(object_group_id),
+        )
+        keys.append(
+            [
+                ObjectKey(
+                    chunk_hash=chunk_hash,
+                    model_name=ipc_key.model_name,
+                    kv_rank=kv_rank,
+                    object_group_id=object_group_id,
+                    cache_salt=cache_salt,
+                    extra_attributes=extra_attributes,
+                    tags=tags,
+                )
+                for chunk_hash in chunk_hashes
+                for kv_rank in kv_ranks
+            ]
+        )
+    return keys
 
 
 def ipc_key_to_grouped_object_keys(
